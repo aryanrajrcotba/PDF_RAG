@@ -1,9 +1,14 @@
 
 import { NextRequest, NextResponse } from 'next/server';
-import { GoogleGenerativeAI } from '@google/generative-ai';
+import OpenAI from 'openai';
+// pdf-parse removed due to compatibility issues
 
-const GEN_AI_KEY = "AIzaSyA2rdFqcvf25Uel8sAo6H--CJeZqtOZPYY"; // As requested by user
-const genAI = new GoogleGenerativeAI(GEN_AI_KEY);
+// Use environment variable for API Key
+const apiKey = process.env.OPENAI_API_KEY;
+
+const openai = new OpenAI({
+    apiKey: apiKey,
+});
 
 export async function POST(req: NextRequest) {
     try {
@@ -14,22 +19,52 @@ export async function POST(req: NextRequest) {
             return NextResponse.json({ error: 'No file uploaded' }, { status: 400 });
         }
 
+        if (!apiKey) {
+            return NextResponse.json({ error: 'OpenAI API Key is missing. Please set OPENAI_API_KEY in .env.local' }, { status: 500 });
+        }
+
         const bytes = await file.arrayBuffer();
         const buffer = Buffer.from(bytes);
         const mimeType = file.type;
 
-        // Initialize Gemini model
-        // User requested gemini-2.0-flash in the initial prompt.
-        // The previous error indicated gemini-1.5-flash was not found (404).
-        // Switching to gemini-2.0-flash.
-        const model = genAI.getGenerativeModel({ model: 'gemini-2.0-flash' });
+        let extractedData = "";
+        let isImage = false;
 
-        const prompt = `
-      Analyze this uploaded document (Image or PDF).
+        if (mimeType === 'application/pdf') {
+            // Handle PDF: Extract text using pdf2json
+            try {
+                const PDFParser = require("pdf2json");
+                const pdfParser = new PDFParser(null, 1); // 1 = text only
+
+                extractedData = await new Promise((resolve, reject) => {
+                    pdfParser.on("pdfParser_dataError", (errData: any) => reject(errData.parserError));
+                    pdfParser.on("pdfParser_dataReady", (pdfData: any) => {
+                        // Extract raw text content
+                        resolve(pdfParser.getRawTextContent());
+                    });
+                    pdfParser.parseBuffer(buffer);
+                });
+
+                // Truncate
+                extractedData = extractedData.slice(0, 50000);
+            } catch (pdfError) {
+                console.error("PDF Parsing Error:", pdfError);
+                return NextResponse.json({ error: 'Failed to parse PDF file.' }, { status: 400 });
+            }
+        } else if (mimeType.startsWith('image/')) {
+            // Handle Image
+            isImage = true;
+            // Convert buffer to base64
+            extractedData = `data:${mimeType};base64,${buffer.toString('base64')}`;
+        } else {
+            return NextResponse.json({ error: 'Unsupported file type. Please upload Image or PDF.' }, { status: 400 });
+        }
+
+        const systemPrompt = `
+      You are an expert document extraction AI.
+      Analyze the provided document (text or image).
       1. Identify if it is a 'Visa', 'Ticket' (Flight/Train/Bus), or 'Other'.
-      2. Extract all relevant available details.
-         - For Visa: Name, Passport Number, Visa Type, Country, valid from/to dates, etc.
-         - For Ticket: Passenger Name, Flight/Transport Number, Date, Time, From, To, Seat, Class, PNR, etc.
+      2. Extract all relevant details such as Name, Dates, Numbers, Locations, PNR, Visa Type, etc.
       3. Return the result in strictly valid JSON format with the following structure:
       {
         "documentType": "Visa" | "Ticket" | "Other",
@@ -41,41 +76,56 @@ export async function POST(req: NextRequest) {
       Do not include markdown formatting (like \`\`\`json) in the response, strictly raw JSON.
     `;
 
-        const result = await model.generateContent([
-            prompt,
-            {
-                inlineData: {
-                    data: buffer.toString('base64'),
-                    mimeType: mimeType,
-                },
-            },
-        ]);
+        let messages: any[] = [
+            { role: "system", content: systemPrompt }
+        ];
 
-        const response = await result.response;
-        const text = response.text();
-
-        // Clean up markdown if present
-        const cleanedText = text.replace(/```json/g, '').replace(/```/g, '').trim();
-
-        let jsonResponse;
-        try {
-            jsonResponse = JSON.parse(cleanedText);
-        } catch (e) {
-            console.error("Failed to parse JSON:", text);
-            return NextResponse.json({ error: 'Failed to parse extracted data', raw: text }, { status: 500 });
+        if (isImage) {
+            messages.push({
+                role: "user",
+                content: [
+                    { type: "text", text: "Extract details from this image." },
+                    {
+                        type: "image_url",
+                        image_url: {
+                            url: extractedData, // Base64 data URL
+                            detail: "high"
+                        }
+                    }
+                ]
+            });
+        } else {
+            // Text content (PDF)
+            messages.push({
+                role: "user",
+                content: `Extract details from this text content:\n\n${extractedData}`
+            });
         }
 
+        const response = await openai.chat.completions.create({
+            model: "gpt-4o",
+            messages: messages,
+            temperature: 0,
+            response_format: { type: "json_object" } // Force JSON mode
+        });
+
+        const content = response.choices[0].message.content;
+
+        if (!content) {
+            throw new Error("No content received from OpenAI");
+        }
+
+        const jsonResponse = JSON.parse(content);
         return NextResponse.json(jsonResponse);
 
     } catch (error: any) {
         console.error('Error processing file:', error);
 
-        // specific handling for 429/Quota errors
-        if (error.status === 429 || error.message?.includes('429') || error.message?.includes('Quota')) {
-            return NextResponse.json(
-                { error: 'Rate limit exceeded. Please wait a moment and try again.' },
-                { status: 429 }
-            );
+        if (error.status === 401) {
+            return NextResponse.json({ error: 'Invalid OpenAI API Key.' }, { status: 401 });
+        }
+        if (error.status === 429) {
+            return NextResponse.json({ error: 'Rate limit exceeded (OpenAI).' }, { status: 429 });
         }
 
         return NextResponse.json({ error: 'Internal Server Error', details: String(error) }, { status: 500 });
